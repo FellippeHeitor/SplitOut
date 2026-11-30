@@ -94,7 +94,7 @@ struct PatchBayView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            Image(systemName: "arrow.triangle.branch").foregroundStyle(.secondary)
+            Image(nsImage: Glyph.image()).foregroundStyle(.secondary).accessibilityHidden(true)
             Text("SplitOut").font(.headline)
             Spacer()
             Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(1)

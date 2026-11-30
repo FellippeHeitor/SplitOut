@@ -27,8 +27,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         router = Router()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "arrow.triangle.branch",
-                                           accessibilityDescription: "SplitOut")
+        statusItem.button?.image = Glyph.image()
         statusItem.button?.target = self
         statusItem.button?.action = #selector(statusItemClicked)
         // On mouse down, like a menu. By mouse up the open panel has already closed itself.
