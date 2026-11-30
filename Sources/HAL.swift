@@ -65,7 +65,7 @@ enum HAL {
 
 // MARK: - Output devices
 
-struct OutputDevice {
+struct OutputDevice: Equatable {
     let id: AudioObjectID
     let uid: String
     let name: String
@@ -84,6 +84,24 @@ struct OutputDevice {
 
     var isVirtual: Bool {
         HAL.uint32(id, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeVirtual
+    }
+
+    /// An SF Symbol that resembles the device.
+    var symbolName: String {
+        let lower = name.lowercased()
+        if lower.contains("airpods") { return "airpods" }
+        if lower.contains("earpods") { return "earpods" }
+        if lower.contains("mac mini") { return "macmini.fill" }
+        if lower.contains("imac") { return "desktopcomputer" }
+        if ["headphone", "headset", "earbud", "buds"].contains(where: lower.contains) { return "headphones" }
+        switch HAL.uint32(id, kAudioDevicePropertyTransportType) {
+        case kAudioDeviceTransportTypeBuiltIn: return "laptopcomputer"
+        case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort: return "display"
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: return "headphones"
+        case kAudioDeviceTransportTypeAirPlay: return "airplayaudio"
+        case kAudioDeviceTransportTypeVirtual: return "waveform"
+        default: return "hifispeaker.fill"
+        }
     }
 
     // MARK: Hardware volume

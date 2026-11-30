@@ -215,7 +215,7 @@ final class RouteSession {
 
 // MARK: - Keeping live routes in line with the saved ones
 
-struct Route: Codable {
+struct Route: Codable, Equatable {
     var appName: String
     var deviceUID: String
     var deviceName: String
@@ -314,6 +314,21 @@ final class Router {
     private func softwareGain(_ uid: String) -> Float {
         let v = softwareVolume(uid)
         return v * v
+    }
+
+    // MARK: Levels
+
+    /// Loudest output since the last call, by app and by device UID. Only what passes through
+    /// SplitOut can be measured: routed apps, and devices with software volume below 100%.
+    func takeLevels(_ done: @escaping (_ apps: [String: Float], _ devices: [String: Float]) -> Void) {
+        queue.async {
+            let apps = self.sessions.mapValues { $0.takePeak() }
+            var devices = self.volumeSessions.mapValues { $0.takePeak() }
+            for (key, session) in self.sessions {
+                devices[session.deviceUID] = max(devices[session.deviceUID] ?? 0, apps[key] ?? 0)
+            }
+            DispatchQueue.main.async { done(apps, devices) }
+        }
     }
 
     // MARK: Keeping up
