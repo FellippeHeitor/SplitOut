@@ -29,7 +29,10 @@ private enum Bay {
     static let deviceX = appWidth + gutter
     static let width = deviceX + deviceWidth
     static let maxHeight: CGFloat = 540
-    static let glow: CGFloat = 12
+    static let glow: CGFloat = 12, fade: CGFloat = 28, corner: CGFloat = 20
+    static let resize = Animation.smooth(duration: 0.3)
+    static let padding: CGFloat = 16, gap: CGFloat = 12
+    static let headerHeight: CGFloat = 22, bannerHeight: CGFloat = 32
     static let spring = Animation.spring(response: 0.38, dampingFraction: 0.78)
 }
 
@@ -46,23 +49,42 @@ struct PatchBayView: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
-            header
-            if model.permissionDenied { permissionBanner }
+        VStack(spacing: Bay.gap) {
+            header.frame(height: Bay.headerHeight)
+            if model.permissionDenied { permissionBanner.frame(height: Bay.bannerHeight) }
             // The padding leaves room for a targeted card's glow, which the scroll view would clip.
-            ScrollView(.vertical) { bay.padding(Bay.glow) }
+            ScrollView(.vertical) { bay.padding(Bay.glow).padding(.bottom, overflows ? Bay.fade : 0) }
                 .scrollBounceBehavior(.basedOnSize)
-                .frame(width: Bay.width + 2 * Bay.glow, height: min(bayHeight, Bay.maxHeight) + 2 * Bay.glow)
+                // A scroll bar would take its width from the content; a fade says the same.
+                .scrollIndicators(.never)
+                .frame(width: Bay.width + 2 * Bay.glow, height: Bay.maxHeight + 2 * Bay.glow)
+                .mask {
+                    VStack(spacing: 0) {
+                        Color.black
+                        LinearGradient(colors: [.black, overflows ? .clear : .black], startPoint: .top, endPoint: .bottom)
+                            .frame(height: Bay.fade)
+                    }
+                }
                 .padding(-Bay.glow)
-            footer
         }
-        .padding(16)
+        .padding(Bay.padding)
+        .frame(width: Self.fullSize.width, height: Self.fullSize.height, alignment: .top)
         .background {
             let tint = defaultDevice.map { model.color(of: $0.id) } ?? .accentColor
             RadialGradient(colors: [tint.opacity(0.16), .clear], center: .topTrailing, startRadius: 0, endRadius: 520)
                 .animation(.easeInOut(duration: 0.5), value: defaultDevice?.id)
                 .ignoresSafeArea()
         }
+        .frame(height: panelHeight, alignment: .top)
+        .clipShape(outline)
+        .background {
+            outline.stroke(.black.opacity(0.45), lineWidth: 6).blur(radius: 9)
+            PanelMaterial()
+        }
+        .overlay { outline.strokeBorder(Color.primary.opacity(0.14), lineWidth: 1) }
+        .animation(Bay.resize, value: panelHeight)
+        .padding(Self.windowMargin)
+        .frame(width: Self.windowSize.width, height: Self.windowSize.height, alignment: .top)
         .onChange(of: rows.map(\.id)) { _, ids in
             if let selected, !ids.contains(selected) { self.selected = nil }
         }
@@ -75,6 +97,7 @@ struct PatchBayView: View {
             Image(systemName: "arrow.triangle.branch").foregroundStyle(.secondary)
             Text("SplitOut").font(.headline)
             Spacer()
+            Text(hint).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             Menu {
                 Toggle("Show Virtual Outputs", isOn: $model.showVirtual)
                 Toggle("Open at Login", isOn: Binding(get: { AppActions.opensAtLogin },
@@ -95,19 +118,10 @@ struct PatchBayView: View {
     private var permissionBanner: some View {
         Button(action: AppActions.openPrivacySettings) {
             Label("Allow audio recording in System Settings to route apps", systemImage: "exclamationmark.triangle.fill")
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(.orange.opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
-    }
-
-    private var footer: some View {
-        Text(hint)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .frame(maxWidth: .infinity)
     }
 
     private var hint: String {
@@ -135,13 +149,30 @@ struct PatchBayView: View {
     }
     private var bayHeight: CGFloat { max(appsHeight, devicesHeight) }
 
-    /// Row 0 is "Everything else".
+    /// The content is always laid out this big, and the panel shows as much of it as fits.
+    private static let fullSize = CGSize(width: Bay.width + 2 * Bay.padding,
+                                         height: 2 * Bay.padding + Bay.headerHeight + Bay.gap
+                                             + Bay.bannerHeight + Bay.gap + Bay.maxHeight)
+    /// Room for the shadow.
+    static let windowMargin: CGFloat = 28
+    static let windowSize = CGSize(width: fullSize.width + 2 * windowMargin, height: fullSize.height + 2 * windowMargin)
+
+    private var overflows: Bool { bayHeight > Bay.maxHeight }
+    private var panelHeight: CGFloat {
+        2 * Bay.padding + Bay.headerHeight + Bay.gap
+            + (model.permissionDenied ? Bay.bannerHeight + Bay.gap : 0)
+            + min(bayHeight, Bay.maxHeight)
+    }
+    private var outline: RoundedRectangle { RoundedRectangle(cornerRadius: Bay.corner, style: .continuous) }
+
+    /// Row 0 is "Everything else". Silent apps come after the button that reveals them, which
+    /// therefore stays put.
     private func appY(_ row: Int) -> CGFloat {
-        (bayHeight - appsHeight) / 2 + CGFloat(row) * (Bay.appHeight + Bay.appSpacing)
+        CGFloat(row) * (Bay.appHeight + Bay.appSpacing)
+            + (row > model.apps.count ? Bay.moreHeight + Bay.appSpacing : 0)
     }
-    private func deviceY(_ index: Int) -> CGFloat {
-        (bayHeight - devicesHeight) / 2 + CGFloat(index) * (Bay.deviceHeight + Bay.deviceSpacing)
-    }
+    private var moreY: CGFloat { CGFloat(model.apps.count + 1) * (Bay.appHeight + Bay.appSpacing) }
+    private func deviceY(_ index: Int) -> CGFloat { CGFloat(index) * (Bay.deviceHeight + Bay.deviceSpacing) }
 
     private func rowName(_ id: String) -> String {
         id == Bay.everythingElse ? "everything else" : rows.first { $0.id == id }?.name ?? ""
@@ -205,7 +236,7 @@ struct PatchBayView: View {
             ForEach(Array(rows.enumerated()), id: \.element.id) { i, app in
                 row(id: app.id, index: i + 1, app: app)
             }
-            if !model.idleApps.isEmpty { moreButton.offset(y: appY(rows.count + 1)) }
+            if !model.idleApps.isEmpty { moreButton.offset(y: moreY) }
 
             ForEach(Array(model.devices.enumerated()), id: \.element.id) { i, device in
                 DeviceCard(model: model, device: device, color: model.color(of: device.id),
@@ -276,12 +307,13 @@ struct PatchBayView: View {
 
     private var moreButton: some View {
         Button {
-            withAnimation(Bay.spring) { model.showIdle.toggle() }
+            model.showIdle.toggle()
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "chevron.right").rotationEffect(.degrees(model.showIdle ? 90 : 0))
-                Text(model.showIdle ? "Hide silent apps"
-                     : "\(model.idleApps.count) silent app\(model.idleApps.count == 1 ? "" : "s")")
+                    .animation(.easeOut(duration: 0.2), value: model.showIdle)
+                // The same text either way: swapping it would cross-fade into a smear.
+                Text("\(model.idleApps.count) silent app\(model.idleApps.count == 1 ? "" : "s")")
                 Spacer()
             }
             .font(.caption.weight(.medium))
@@ -291,6 +323,7 @@ struct PatchBayView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityValue(model.showIdle ? "expanded" : "collapsed")
     }
 
     // MARK: Connecting
@@ -329,6 +362,28 @@ struct PatchBayView: View {
         if id == Bay.everythingElse { model.makeDefault(device) } else { model.setRoute(of: id, to: device) }
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
+}
+
+/// The system's popover material, showing what is behind the window.
+private struct PanelMaterial: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .popover
+        view.blendingMode = .behindWindow
+        view.state = .active
+        // This material ignores clipping, but takes a stretchable mask.
+        let radius = Bay.corner
+        let mask = NSImage(size: CGSize(width: 2 * radius + 1, height: 2 * radius + 1), flipped: false) { rect in
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        mask.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        mask.resizingMode = .stretch
+        view.maskImage = mask
+        return view
+    }
+
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
 // MARK: - Cables
