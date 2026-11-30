@@ -223,7 +223,9 @@ struct Route: Codable {
 
 final class Router {
     private let queue = DispatchQueue(label: "SplitOut.router")
+    private let hardwareQueue = DispatchQueue(label: "SplitOut.hardwareVolume", qos: .userInteractive)
     private let lock = NSLock()
+    private var hardwareTargets: [String: Float] = [:]     // device UID -> volume still to be written
     private var storedRoutes: [String: Route] = [:]
     private var storedStatus: [String: String] = [:]
     private var storedVolumes: [String: Float] = [:]       // device UID -> software volume
@@ -272,11 +274,14 @@ final class Router {
     // MARK: Volume
 
     func volume(of device: OutputDevice) -> Float {
-        device.hasHardwareVolume ? device.hardwareVolume ?? 0 : softwareVolume(device.uid)
+        if let target = lock.withLock({ hardwareTargets[device.uid] }) { return target }
+        return device.hasHardwareVolume ? device.hardwareVolume ?? 0 : softwareVolume(device.uid)
     }
 
     func setVolume(_ volume: Float, of device: OutputDevice) {
-        if device.hasHardwareVolume { return device.setHardwareVolume(volume) }
+        // Asking the device anything mid-write would wait for the write, so ask only between them.
+        let writing = lock.withLock { hardwareTargets[device.uid] != nil }
+        if writing || device.hasHardwareVolume { return setHardwareVolume(volume, of: device) }
         lock.withLock { storedVolumes[device.uid] = volume < 1 ? max(volume, 0) : nil }
         UserDefaults.standard.set(lock.withLock { storedVolumes.mapValues { Double($0) } }, forKey: volumesKey)
         queue.async {
@@ -285,6 +290,21 @@ final class Router {
             for session in self.sessions.values where session.deviceUID == device.uid { session.setGain(gain) }
             // Dragging along the slider only changes the gain; starting is the one thing left to do.
             if gain < 1, self.volumeSessions[device.uid] == nil { self.reconcile() }
+        }
+    }
+
+    /// USB headphones can take over 20 ms per change, longer than the mouse takes to move again.
+    /// Write in the background, skipping values that a newer one has already replaced.
+    private func setHardwareVolume(_ volume: Float, of device: OutputDevice) {
+        let idle = lock.withLock { hardwareTargets.updateValue(volume, forKey: device.uid) == nil }
+        guard idle else { return }
+        hardwareQueue.async {
+            while let target = self.lock.withLock({ self.hardwareTargets[device.uid] }) {
+                device.setHardwareVolume(target)
+                self.lock.withLock {
+                    if self.hardwareTargets[device.uid] == target { self.hardwareTargets[device.uid] = nil }
+                }
+            }
         }
     }
 
