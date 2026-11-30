@@ -283,7 +283,7 @@ struct PatchBayView: View {
                 }
                 .onEnded { _ in drop() })
             .contextMenu {
-                if let app, app.route != nil {
+                if let app, app.route != nil || app.dormant {
                     Button("Same as Everything Else") { model.setRoute(of: id, to: nil) }
                     Divider()
                 }
@@ -297,7 +297,7 @@ struct PatchBayView: View {
                 ForEach(model.devices.filter { $0.device != nil }) { device in
                     Button("Play on \(device.name)") { connect(id, to: device) }
                 }
-                if app?.route != nil {
+                if app?.route != nil || app?.dormant == true {
                     Button("Same as everything else") { model.setRoute(of: id, to: nil) }
                 }
             }
@@ -418,16 +418,18 @@ private struct CableView: View {
     var body: some View {
         let shape = CableShape(from: from, to: to)
         let level = CGFloat(meters.apps[id] ?? 0)
+        // Glow and motion stand for sound that was measured, never for a guess.
+        let sounding = playing && !dimmed && level > 0
         let strength = dimmed ? 0.18 : follows ? (playing ? 0.55 : 0.2) : 0.95
         ZStack(alignment: .topLeading) {
-            if playing && !dimmed {
-                shape.stroke(color.opacity(0.18 + 0.3 * level), style: StrokeStyle(lineWidth: 6 + 12 * level, lineCap: .round))
+            if sounding {
+                shape.stroke(color.opacity(0.48 * level.squareRoot()), style: StrokeStyle(lineWidth: 6 + 12 * level, lineCap: .round))
                     .blur(radius: 4)
             }
             shape.stroke(color.opacity(highlighted ? 1 : strength),
                          style: StrokeStyle(lineWidth: follows ? 1.5 : 3, lineCap: .round,
                                             dash: follows && !playing ? [3, 5] : []))
-            if playing && !dimmed && !reduceMotion {
+            if sounding && !reduceMotion {
                 // Sound travelling along the cable.
                 TimelineView(.animation(minimumInterval: 1 / 30)) { context in
                     let phase = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
@@ -486,12 +488,21 @@ private struct AppRowView: View {
                     .foregroundStyle(app?.route != nil && app?.status != nil ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
             }
             Spacer(minLength: 0)
-            if app?.route != nil && hovering {
+            if (app?.route != nil || app?.dormant == true) && hovering {
                 Button(action: reset) { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
                     .buttonStyle(.plain)
                     .help("Play with everything else again")
             } else if app?.playing == true {
-                PlayingBars(level: meters.apps[id], color: color ?? .secondary)
+                if let levels = meters.history[id] {
+                    LevelBars(levels: levels, color: color ?? .secondary)
+                } else {
+                    // Not passing through SplitOut, so there is nothing to measure.
+                    Image(systemName: "speaker.wave.2.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(color ?? .secondary)
+                        .frame(width: 20)
+                        .accessibilityHidden(true)
+                }
             }
         }
         .padding(.leading, 9)
@@ -514,6 +525,7 @@ private struct AppRowView: View {
 
     private var subtitle: String {
         guard let app else { return deviceName ?? "Default output" }
+        if app.dormant { return "Already the default output" }
         guard let route = app.route else { return app.playing ? "Playing" : "Silent" }
         return app.status ?? "→ \(deviceName ?? route.deviceName)"
     }
@@ -528,24 +540,18 @@ private struct AppRowView: View {
     }
 }
 
-/// Follows the app's real level when its sound passes through SplitOut, else just sways.
-private struct PlayingBars: View {
-    let level: Float?
+/// The app's last few measured levels, newest on the right. Flat when it is silent.
+private struct LevelBars: View {
+    let levels: [Float]
     let color: Color
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1 / 20, paused: reduceMotion)) { context in
-            let t = context.date.timeIntervalSinceReferenceDate
-            HStack(alignment: .center, spacing: 2) {
-                ForEach(0..<4, id: \.self) { i in
-                    let sway = 0.5 + 0.5 * sin(t * (4.1 + Double(i) * 1.3) + Double(i) * 2)
-                    let loud = level.map { Double($0).squareRoot() } ?? 0.5
-                    Capsule().fill(color).frame(width: 2.5, height: 3 + 13 * loud * (0.35 + 0.65 * sway))
-                }
+        HStack(alignment: .center, spacing: 1.5) {
+            ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
+                Capsule().fill(color).frame(width: 2, height: 2 + 14 * CGFloat(level).squareRoot())
             }
-            .frame(width: 18, height: 18)
         }
+        .frame(width: 20, height: 18)
         .accessibilityHidden(true)
     }
 }

@@ -9,6 +9,7 @@ struct BayApp: Identifiable, Equatable {
     let playing: Bool
     var route: Route?
     var status: String?          // why the route isn't active
+    var dormant = false          // has a saved route, but to what is now the default output
 }
 
 struct BayDevice: Identifiable, Equatable {
@@ -26,8 +27,33 @@ struct BayDevice: Identifiable, Equatable {
 final class BayMeters: ObservableObject {
     @Published private(set) var apps: [String: Float] = [:]
     @Published private(set) var devices: [String: Float] = [:]
+    /// Measured levels of each routed app, oldest first, unsmoothed. An app that isn't
+    /// measured has no entry, which is different from one that is silent.
+    @Published private(set) var history: [String: [Float]] = [:]
+    static let historyLength = 6
+    private var held: [String: Float]?
+
+    func reset() {
+        apps = [:]
+        devices = [:]
+        history = [:]
+        held = nil
+    }
+
+    /// Two readings make one bar, or the bars would scroll too fast to follow.
+    private func record(_ levels: [String: Float]) {
+        guard let first = held else { held = levels; return }
+        held = nil
+        var new: [String: [Float]] = [:]
+        for (key, level) in levels {
+            let past = history[key] ?? Array(repeating: 0, count: Self.historyLength)
+            new[key] = Array(past.dropFirst()) + [min(max(level, first[key] ?? 0), 1)]
+        }
+        if new != history { history = new }
+    }
 
     func show(apps newApps: [String: Float], devices newDevices: [String: Float]) {
+        record(newApps)
         let a = Self.settle(apps, newApps), d = Self.settle(devices, newDevices)
         if a != apps { apps = a }
         if d != devices { devices = d }
@@ -87,6 +113,7 @@ final class BayModel: ObservableObject {
     func stop() {
         timers.forEach { $0.invalidate() }
         timers = []
+        meters.reset()
     }
 
     private func readLevels() {
@@ -132,8 +159,9 @@ final class BayModel: ObservableObject {
         let permission = CapturePermission.state
         result.denied = permission == .denied
         let permitted = [.granted, .unknown].contains(permission)
-        let routes = router.routes, status = router.status
-        let defaultID = OutputDevice.defaultID
+        let saved = router.routes, status = router.status
+        let defaultID = OutputDevice.defaultID, defaultUID = OutputDevice.defaultUID
+        let routes = saved.filter { $0.value.deviceUID != defaultUID }
         let inUse = Set(routes.values.map(\.deviceUID))
 
         let all = OutputDevice.all()
@@ -157,7 +185,8 @@ final class BayModel: ObservableObject {
         var active: [BayApp] = []
         for app in running where app.isPlaying || app.isRegular || routes[app.key] != nil {
             let row = BayApp(id: app.key, name: app.name, path: app.path, playing: app.isPlaying,
-                             route: routes[app.key], status: routes[app.key] == nil ? nil : status[app.key])
+                             route: routes[app.key], status: routes[app.key] == nil ? nil : status[app.key],
+                             dormant: saved[app.key] != nil && routes[app.key] == nil)
             if app.isPlaying || row.route != nil { active.append(row) } else { result.idle.append(row) }
         }
         for (key, route) in routes where !running.contains(where: { $0.key == key }) {
@@ -175,14 +204,17 @@ final class BayModel: ObservableObject {
 
     func setRoute(of id: String, to device: BayDevice?) {
         guard let app = (apps + idleApps).first(where: { $0.id == id }) else { return }
-        let route = device.map { Route(appName: app.name, deviceUID: $0.id, deviceName: $0.name) }
-        guard app.route?.deviceUID != route?.deviceUID else { return }
+        let route = device.flatMap { device in
+            device.isDefault ? nil : Route(appName: app.name, deviceUID: device.id, deviceName: device.name)
+        }
+        guard app.route?.deviceUID != route?.deviceUID || app.dormant else { return }
         hold()
         router.setRoute(route, for: id)
         for list in [\BayModel.apps, \BayModel.idleApps] {
             guard let i = self[keyPath: list].firstIndex(where: { $0.id == id }) else { continue }
             self[keyPath: list][i].route = route
             self[keyPath: list][i].status = nil
+            self[keyPath: list][i].dormant = false
         }
         if route != nil, CapturePermission.state == .notAsked {
             CapturePermission.request { [weak self] _ in self?.router.refresh() }

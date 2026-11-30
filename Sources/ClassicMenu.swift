@@ -22,7 +22,9 @@ final class ClassicMenu: NSObject, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let devices = OutputDevice.all()
-        let routes = router.routes
+        // Routes to the default output are dormant.
+        let defaultUID = OutputDevice.defaultUID
+        let routes = router.routes.filter { $0.value.deviceUID != defaultUID }
         let status = router.status
         let apps = AudioApp.all()
 

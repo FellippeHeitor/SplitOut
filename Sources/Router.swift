@@ -248,6 +248,7 @@ final class Router {
         storedVolumes = (UserDefaults.standard.dictionary(forKey: volumesKey) as? [String: Double] ?? [:])
             .mapValues { Float($0) }
         for selector in [kAudioHardwarePropertyProcessObjectList, kAudioHardwarePropertyDevices,
+                         kAudioHardwarePropertyDefaultOutputDevice,
                          kAudioHardwarePropertyServiceRestarted] {
             var addr = HAL.address(selector)
             AudioObjectAddPropertyListenerBlock(HAL.system, &addr, queue) { [weak self] _, _ in
@@ -263,7 +264,9 @@ final class Router {
         refresh()
     }
 
-    func setRoute(_ route: Route?, for key: String) {
+    /// Choosing the default output means playing with everything else, so it isn't kept as a route.
+    func setRoute(_ chosen: Route?, for key: String) {
+        let route = chosen?.deviceUID == OutputDevice.defaultUID ? nil : chosen
         lock.withLock { storedRoutes[key] = route }
         if let data = try? JSONEncoder().encode(routes) {
             UserDefaults.standard.set(data, forKey: defaultsKey)
@@ -362,7 +365,10 @@ final class Router {
 
         for key in sessions.keys where wanted[key] == nil { drop(key) }
 
+        let defaultUID = OutputDevice.defaultUID
         for (key, route) in wanted {
+            // The app plays there anyway. The route is kept for when the default changes.
+            if route.deviceUID == defaultUID { drop(key); continue }
             guard permitted else { drop(key); status[key] = "needs permission"; continue }
             guard let device = devices[route.deviceUID] else {
                 drop(key); status[key] = "\(route.deviceName) not connected"; continue

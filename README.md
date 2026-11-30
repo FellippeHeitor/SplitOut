@@ -16,7 +16,8 @@ SplitOut lives in the menu bar. It needs no audio driver and no restart.
 - **Sets volumes.** Every output gets a volume control, including most HDMI and DisplayPort monitors,
   which have none in macOS.
 - **Picks the default.** Drag "Everything else" to choose where all other sound goes.
-- **Shows what's playing.** Cables move while an app is playing.
+- **Shows what's playing.** Routed apps have a live level meter. Other apps that are playing show a
+  speaker.
 
 Prefer a plain menu? Choose **Use Classic Interface** from the gear menu.
 

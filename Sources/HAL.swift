@@ -151,6 +151,8 @@ struct OutputDevice: Equatable {
         HAL.uint32(HAL.system, kAudioHardwarePropertyDefaultOutputDevice)
     }
 
+    static var defaultUID: String? { defaultID.flatMap { HAL.string($0, kAudioDevicePropertyDeviceUID) } }
+
     /// Makes this the output for everything that isn't routed, alert sounds included.
     func makeDefault() {
         for selector in [kAudioHardwarePropertyDefaultOutputDevice,
