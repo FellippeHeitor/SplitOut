@@ -1,5 +1,7 @@
 // Moves an app's audio to another device: tap the app (which mutes its normal output),
 // then play the tapped audio through a private aggregate device built on the target.
+// Software volume, for devices that have none, works the same way: tap everything headed
+// for the device and play it back on that same device, turned down.
 import AppKit
 import CoreAudio
 
@@ -14,17 +16,38 @@ final class RouteSession {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
-    /// Written by the audio thread, read for debugging only.
-    let peak = UnsafeMutablePointer<Float>.allocate(capacity: 1)
+    /// Shared with the audio thread.
+    private struct Shared {
+        var targetGain: Float
+        var gain: Float          // audio thread only; glides to targetGain
+        var frames: Int          // frames handled since I/O began flowing
+        var silentFrames: Int    // frames since the tap last delivered a sound
+        var peak: Float          // output level, for debugging
+    }
+    private let shared = UnsafeMutablePointer<Shared>.allocate(capacity: 1)
 
-    init(name: String, processes: [AudioObjectID], device: OutputDevice) throws {
+    /// Plays `app` on `device`.
+    static func route(_ app: AudioApp, to device: OutputDevice, gain: Float) throws -> RouteSession {
+        try RouteSession(name: app.name, tap: CATapDescription(stereoMixdownOfProcesses: app.processes),
+                         processes: app.processes, device: device, gain: gain)
+    }
+
+    /// Turns down everything sent to `device`, except what `excluded` play.
+    static func volume(of device: OutputDevice, excluding excluded: [AudioObjectID], gain: Float) throws -> RouteSession {
+        try RouteSession(name: "\(device.name) volume",
+                         tap: CATapDescription(excludingProcesses: excluded, deviceUID: device.uid, stream: 0),
+                         processes: excluded, device: device, gain: gain)
+    }
+
+    private init(name: String, tap: CATapDescription, processes: [AudioObjectID],
+                 device: OutputDevice, gain: Float) throws {
         self.deviceUID = device.uid
         self.deviceID = device.id
         self.processes = processes
         self.sampleRate = HAL.double(device.id, kAudioDevicePropertyNominalSampleRate) ?? 0
-        peak.initialize(to: 0)
+        shared.initialize(to: Shared(targetGain: gain, gain: gain, frames: 0, silentFrames: 0, peak: 0))
 
-        tapDescription = CATapDescription(stereoMixdownOfProcesses: processes)
+        tapDescription = tap
         tapDescription.name = "SplitOut – \(name)"
         tapDescription.isPrivate = true
         // Muted only while we are reading, so a stall or crash here gives the app its sound back.
@@ -57,7 +80,7 @@ final class RouteSession {
             usleep(25_000)
         }
 
-        try check(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil, Self.makeIOBlock(peak)), "Create I/O")
+        try check(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil, Self.makeIOBlock(shared)), "Create I/O")
         disableMicrophoneStreams()
         try check(AudioDeviceStart(aggregateID, procID), "Start I/O")
     }
@@ -83,7 +106,7 @@ final class RouteSession {
     }
 
     /// Runs on the real-time audio thread: no allocation, locks or Objective-C in here.
-    private static func makeIOBlock(_ peak: UnsafeMutablePointer<Float>) -> AudioDeviceIOBlock {
+    private static func makeIOBlock(_ shared: UnsafeMutablePointer<Shared>) -> AudioDeviceIOBlock {
         { _, inData, _, outData, _ in
             let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inData))
             let outputs = UnsafeMutableAudioBufferListPointer(outData)
@@ -99,7 +122,14 @@ final class RouteSession {
             var totalOut = 0
             for i in 0..<outputs.count { totalOut += Int(outputs[i].mNumberChannels) }
 
+            // Glide to a new volume over one buffer so moving the slider doesn't click.
+            let startGain = shared.pointee.gain
+            let endGain = shared.pointee.targetGain
+            let gainStep = inFrames > 0 ? (endGain - startGain) / Float(inFrames) : 0
+            shared.pointee.gain = endGain
+
             var level: Float = 0
+            var silent = true
             var channel = 0          // running channel number across all output buffers
             for i in 0..<outputs.count {
                 let outChannels = Int(outputs[i].mNumberChannels)
@@ -108,20 +138,28 @@ final class RouteSession {
                     continue
                 }
                 let frames = min(inFrames, Int(outputs[i].mDataByteSize) / (4 * outChannels))
-                for c in 0..<outChannels where channel + c < 2 {
+                for c in 0..<outChannels where channel + c < max(inChannels, 2) {
                     let sourceChannel = min(channel + c, inChannels - 1)
                     for f in 0..<frames {
                         var s = src[f * inChannels + sourceChannel]
                         if totalOut == 1 && inChannels > 1 { s = (s + src[f * inChannels + 1]) * 0.5 }
+                        if s != 0 { silent = false }
+                        s *= startGain + gainStep * Float(f)
                         dst[f * outChannels + c] = s
                         level = max(level, abs(s))
                     }
                 }
                 channel += outChannels
             }
-            peak.pointee = max(level, peak.pointee)
+            shared.pointee.frames += inFrames
+            shared.pointee.silentFrames = silent ? shared.pointee.silentFrames + inFrames : 0
+            shared.pointee.peak = max(level, shared.pointee.peak)
         }
     }
+
+    /// Changing a tap that is still waiting for its first sound stalls an app that is starting
+    /// to play on that device for over ten seconds. Once sound has been flowing it is safe.
+    var isFlowing: Bool { sampleRate > 0 && Double(shared.pointee.frames) > sampleRate }
 
     /// Follows helper processes coming and going without a gap in playback.
     func update(processes new: [AudioObjectID]) -> Bool {
@@ -133,6 +171,25 @@ final class RouteSession {
         }
         if status == noErr { processes = new }
         return status == noErr
+    }
+
+    func setGain(_ gain: Float) { shared.pointee.targetGain = gain }
+
+    func takePeak() -> Float {
+        defer { shared.pointee.peak = 0 }
+        return shared.pointee.peak
+    }
+
+    /// Running I/O keeps the device and the Mac awake, and auto-start only waits for the first
+    /// sound. Once everything tapped has stopped, go back to waiting.
+    func releaseIfIdle(stillPlaying: () -> Bool) {
+        guard let procID, sampleRate > 0, Double(shared.pointee.silentFrames) > 5 * sampleRate,
+              !stillPlaying() else { return }
+        AudioDeviceStop(aggregateID, procID)
+        shared.pointee.silentFrames = 0
+        shared.pointee.frames = 0
+        let status = AudioDeviceStart(aggregateID, procID)
+        if status != noErr { NSLog("SplitOut: %@", HALError(what: "Wait for audio", status: status).description) }
     }
 
     var isStale: Bool {
@@ -153,7 +210,7 @@ final class RouteSession {
         tapID = AudioObjectID(kAudioObjectUnknown)
     }
 
-    deinit { stop(); peak.deallocate() }
+    deinit { stop(); shared.deallocate() }
 }
 
 // MARK: - Keeping live routes in line with the saved ones
@@ -169,9 +226,13 @@ final class Router {
     private let lock = NSLock()
     private var storedRoutes: [String: Route] = [:]
     private var storedStatus: [String: String] = [:]
+    private var storedVolumes: [String: Float] = [:]       // device UID -> software volume
     private var sessions: [String: RouteSession] = [:]     // only touched on `queue`
+    private var volumeSessions: [String: RouteSession] = [:]   // by device UID, only touched on `queue`
+    private var exclusionsChanged: [String: Date] = [:]        // by device UID, only touched on `queue`
     private var pending: DispatchWorkItem?                 // only touched on `queue`
     private let defaultsKey = "routes"
+    private let volumesKey = "softwareVolumes"
 
     var routes: [String: Route] { lock.withLock { storedRoutes } }
     /// Why a saved route isn't active, for the menu.
@@ -182,6 +243,8 @@ final class Router {
            let saved = try? JSONDecoder().decode([String: Route].self, from: data) {
             storedRoutes = saved
         }
+        storedVolumes = (UserDefaults.standard.dictionary(forKey: volumesKey) as? [String: Double] ?? [:])
+            .mapValues { Float($0) }
         for selector in [kAudioHardwarePropertyProcessObjectList, kAudioHardwarePropertyDevices,
                          kAudioHardwarePropertyServiceRestarted] {
             var addr = HAL.address(selector)
@@ -206,21 +269,48 @@ final class Router {
         refresh()
     }
 
+    // MARK: Volume
+
+    func volume(of device: OutputDevice) -> Float {
+        device.hasHardwareVolume ? device.hardwareVolume ?? 0 : softwareVolume(device.uid)
+    }
+
+    func setVolume(_ volume: Float, of device: OutputDevice) {
+        if device.hasHardwareVolume { return device.setHardwareVolume(volume) }
+        lock.withLock { storedVolumes[device.uid] = volume < 1 ? max(volume, 0) : nil }
+        UserDefaults.standard.set(lock.withLock { storedVolumes.mapValues { Double($0) } }, forKey: volumesKey)
+        queue.async {
+            let gain = self.softwareGain(device.uid)
+            self.volumeSessions[device.uid]?.setGain(gain)
+            for session in self.sessions.values where session.deviceUID == device.uid { session.setGain(gain) }
+            // Dragging along the slider only changes the gain; starting is the one thing left to do.
+            if gain < 1, self.volumeSessions[device.uid] == nil { self.reconcile() }
+        }
+    }
+
+    private func softwareVolume(_ uid: String) -> Float { lock.withLock { storedVolumes[uid] ?? 1 } }
+
+    /// Squared, so the slider sounds even along its length.
+    private func softwareGain(_ uid: String) -> Float {
+        let v = softwareVolume(uid)
+        return v * v
+    }
+
+    // MARK: Keeping up
+
     func refresh() { queue.async { self.reconcile() } }
 
-    func shutDown() {
-        queue.sync {
-            sessions.values.forEach { $0.stop() }
-            sessions.removeAll()
-        }
+    func shutDown() { queue.sync { self.dropAll() } }
+
+    private func dropAll() {
+        (Array(sessions.values) + Array(volumeSessions.values)).forEach { $0.stop() }
+        sessions.removeAll()
+        volumeSessions.removeAll()
     }
 
     private func schedule(rebuild: Bool) {
         pending?.cancel()
-        if rebuild {
-            sessions.values.forEach { $0.stop() }
-            sessions.removeAll()
-        }
+        if rebuild { dropAll() }
         let work = DispatchWorkItem { [weak self] in self?.reconcile() }
         pending = work
         queue.asyncAfter(deadline: .now() + 0.15, execute: work)
@@ -228,7 +318,8 @@ final class Router {
 
     private func reconcile() {
         let wanted = routes
-        guard !wanted.isEmpty || !sessions.isEmpty else { return }
+        let turnedDown = lock.withLock { storedVolumes }
+        guard !(wanted.isEmpty && sessions.isEmpty && turnedDown.isEmpty && volumeSessions.isEmpty) else { return }
         var status: [String: String] = [:]
         let permitted = [.granted, .unknown].contains(CapturePermission.state)
         let apps = Dictionary(AudioApp.all().map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
@@ -245,25 +336,67 @@ final class Router {
 
             if let session = sessions[key] {
                 let sameTarget = session.deviceUID == route.deviceUID && !session.isStale
-                if sameTarget && Set(session.processes) == Set(app.processes) { continue }
+                if sameTarget && Set(session.processes) == Set(app.processes) {
+                    session.releaseIfIdle { app.isPlaying }
+                    continue
+                }
                 if sameTarget && session.update(processes: app.processes) { continue }
                 drop(key)
             }
             do {
-                sessions[key] = try RouteSession(name: app.name, processes: app.processes, device: device)
+                sessions[key] = try .route(app, to: device, gain: gain(for: device))
                 NSLog("SplitOut: %@ -> %@", app.name, device.name)
             } catch {
                 status[key] = "\(error)"
                 NSLog("SplitOut: %@: %@", app.name, "\(error)")
             }
         }
+        reconcileVolumes(turnedDown, devices: permitted ? devices : [:])
         lock.withLock { storedStatus = status }
         if ProcessInfo.processInfo.environment["SPLITOUT_DEBUG"] != nil {
-            for (key, session) in sessions {
-                NSLog("SplitOut debug: %@ peak %.4f", key, session.peak.pointee)
-                session.peak.pointee = 0
+            for (key, session) in sessions.merging(volumeSessions, uniquingKeysWith: { a, _ in a }) {
+                NSLog("SplitOut debug: %@ peak %.4f", key, session.takePeak())
             }
         }
+    }
+
+    private func reconcileVolumes(_ turnedDown: [String: Float], devices: [String: OutputDevice]) {
+        for uid in volumeSessions.keys where turnedDown[uid] == nil || devices[uid] == nil {
+            volumeSessions.removeValue(forKey: uid)?.stop()
+        }
+        for uid in turnedDown.keys {
+            guard let device = devices[uid], !device.hasHardwareVolume else { continue }
+            // Leave out our own playback, and routed apps, which would otherwise be heard here too.
+            guard let own = AudioApp.ownProcess else { continue }
+            let excluded = [own] + sessions.values.flatMap(\.processes)
+            if let session = volumeSessions[uid] {
+                if !session.isStale && Set(session.processes) == Set(excluded) {
+                    exclusionsChanged[uid] = nil
+                    session.releaseIfIdle { AudioApp.isAnything(playingOn: device, besides: excluded) }
+                    continue
+                }
+                // See `isFlowing`. If nothing is flowing, give a starting app time to finish.
+                let since = exclusionsChanged[uid] ?? Date()
+                exclusionsChanged[uid] = since
+                if !session.isStale, !session.isFlowing, Date().timeIntervalSince(since) < 2 {
+                    queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.reconcile() }
+                    continue
+                }
+                exclusionsChanged[uid] = nil
+                if !session.isStale && session.update(processes: excluded) { continue }
+                volumeSessions.removeValue(forKey: uid)?.stop()
+            }
+            do {
+                volumeSessions[uid] = try .volume(of: device, excluding: excluded, gain: softwareGain(uid))
+                NSLog("SplitOut: software volume on %@", device.name)
+            } catch {
+                NSLog("SplitOut: %@ volume: %@", device.name, "\(error)")
+            }
+        }
+    }
+
+    private func gain(for device: OutputDevice) -> Float {
+        device.hasHardwareVolume ? 1 : softwareGain(device.uid)
     }
 
     private func drop(_ key: String) {

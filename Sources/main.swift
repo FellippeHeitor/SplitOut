@@ -16,6 +16,8 @@ if CommandLine.arguments.contains("--list") {
 final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var router: Router!
+    private var volumeRows: [VolumeRow] = []
+    private var volumeTimer: Timer?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         router = Router()
@@ -47,6 +49,22 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
+        header(menu, "Volume")
+        // Virtual devices (meeting apps' drivers) only clutter the list unless they're in use.
+        let inUse = Set(routes.values.map(\.deviceUID))
+        let captureAllowed = [.granted, .unknown].contains(CapturePermission.state)
+        volumeRows = devices.filter { !$0.isVirtual || $0.id == OutputDevice.defaultID || inUse.contains($0.uid) }
+            .map { device in
+                VolumeRow(device: device, router: router,
+                          enabled: device.hasHardwareVolume || captureAllowed)
+            }
+        for row in volumeRows {
+            let entry = NSMenuItem()
+            entry.view = row
+            menu.addItem(entry)
+        }
+
+        menu.addItem(.separator())
         header(menu, "Everything else")
         let current = devices.first { $0.id == OutputDevice.defaultID }
         let defaultItem = add(menu, current?.name ?? "Default output", nil)
@@ -73,6 +91,20 @@ final class MenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         let quit = add(menu, "Quit SplitOut", #selector(quit))
         quit.keyEquivalent = "q"
+    }
+
+    // Follow the keyboard's volume keys and other apps while the menu is open.
+    func menuWillOpen(_ menu: NSMenu) {
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            self?.volumeRows.forEach { $0.reload() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        volumeTimer = timer
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        volumeTimer?.invalidate()
+        volumeTimer = nil
     }
 
     private func addApp(_ menu: NSMenu, key: String, name: String, path: String?,

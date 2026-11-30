@@ -1,5 +1,6 @@
 // Thin helpers over the Core Audio HAL property API.
 import AppKit
+import AudioToolbox
 import CoreAudio
 import Darwin
 
@@ -81,6 +82,53 @@ struct OutputDevice {
         }
     }
 
+    var isVirtual: Bool {
+        HAL.uint32(id, kAudioDevicePropertyTransportType) == kAudioDeviceTransportTypeVirtual
+    }
+
+    // MARK: Hardware volume
+
+    /// Core Audio's "main" volume, which also covers devices that only have per-channel controls.
+    private static let volumeAddress = HAL.address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                                                   kAudioObjectPropertyScopeOutput)
+    private static let muteAddress = HAL.address(kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput)
+
+    /// False for most HDMI and DisplayPort monitors.
+    var hasHardwareVolume: Bool {
+        var addr = Self.volumeAddress
+        var settable: DarwinBoolean = false
+        return AudioObjectHasProperty(id, &addr)
+            && AudioObjectIsPropertySettable(id, &addr, &settable) == noErr && settable.boolValue
+    }
+
+    /// 0...1, reading a muted device as 0.
+    var hardwareVolume: Float? {
+        var addr = Self.muteAddress
+        var muted: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &muted) == noErr, muted != 0 { return 0 }
+        addr = Self.volumeAddress
+        var value: Float32 = 0
+        size = UInt32(MemoryLayout<Float32>.size)
+        return AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr ? value : nil
+    }
+
+    func setHardwareVolume(_ volume: Float) {
+        var addr = Self.volumeAddress
+        var value: Float32 = min(max(volume, 0), 1)
+        let status = AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &value)
+        if status != noErr { NSLog("SplitOut: %@", HALError(what: "Set volume", status: status).description) }
+        if value > 0 {
+            addr = Self.muteAddress
+            var off: UInt32 = 0
+            if AudioObjectHasProperty(id, &addr) {
+                AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &off)
+            }
+        }
+    }
+
+    // MARK: Default output
+
     static var defaultID: AudioObjectID? {
         HAL.uint32(HAL.system, kAudioHardwarePropertyDefaultOutputDevice)
     }
@@ -123,6 +171,24 @@ struct AudioApp {
             apps[owner.key] = app
         }
         return apps.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Our own audio client, which device-wide taps must leave out or they would feed back.
+    static var ownProcess: AudioObjectID? {
+        var addr = HAL.address(kAudioHardwarePropertyTranslatePIDToProcessObject)
+        var pid = getpid()
+        var object = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = AudioObjectGetPropertyData(HAL.system, &addr, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &object)
+        return status == noErr && object != kAudioObjectUnknown ? object : nil
+    }
+
+    static func isAnything(playingOn device: OutputDevice, besides excluded: [AudioObjectID]) -> Bool {
+        HAL.ids(HAL.system, kAudioHardwarePropertyProcessObjectList).contains { object in
+            !excluded.contains(object)
+                && HAL.uint32(object, kAudioProcessPropertyIsRunningOutput) == 1
+                && HAL.ids(object, kAudioProcessPropertyDevices, kAudioObjectPropertyScopeOutput).contains(device.id)
+        }
     }
 
     private static func identify(_ pid: pid_t, _ object: AudioObjectID) -> AudioApp? {
